@@ -1227,6 +1227,79 @@ let
     "memories"
     "plugins"
   ];
+
+  # ── Gateway/backend service identity ────────────────────────────────────
+  # Hermes's own runtime (hermes_cli.gateway.get_service_name() /
+  # _profile_suffix(), mirrored for a REQUESTED home by
+  # hermes_cli.gateway_runtime_service.service_suffix()) derives the unit
+  # name it looks for from HERMES_HOME, not from a fixed string:
+  #
+  #   ""              the home is this platform's ACCOUNT-native default
+  #                    (`~/.hermes`, resolved)
+  #   "<name>"        home is `<default>/profiles/<name>` with a
+  #                    service-safe name (the profile multiplexer; see
+  #                    hermes_cli.gateway._profile_name_from_home)
+  #   sha256(home)[:8] anything else, so a custom root can never collide
+  #                    with the production `hermes-gateway` unit
+  #
+  # `hermes gateway install` always derives the unit it writes from this
+  # same function, so it can never disagree with itself. Both Nix modules
+  # used to hardcode the unit as `hermes-agent`, so Hermes's own service
+  # discovery (hermes_cli.gateway_runtime_service._systemd, _launchd) never
+  # finds the Nix-managed unit — it only ever globs
+  # `hermes-gateway[-<suffix>].service` / `ai.hermes.gateway[-<suffix>]`.
+  # Each `hermes` invocation then believes no gateway is running, spawns its
+  # own unmanaged one, and the real unit's `hermes gateway run` finds that
+  # lock already held, exits with the gateway's TEMPFAIL code, and
+  # `Restart=always` loops it forever.
+  #
+  # The `<root>/profiles/<name>` case needs a profile ROOT above `home` to
+  # detect, and neither module ever sets hermesHome underneath such a root —
+  # NixOS's `hermesHome` is always `${stateDir}/.hermes` (never
+  # `.../profiles/<name>`), and Home Manager's `hermesHome` is a single flat
+  # string with no notion of a profile root either. Reproducing that branch
+  # here would be dead code pretending to mean something; the comment is
+  # the implementation.
+  #
+  # Python hashes `home.resolve()`, so a hermesHome string that is not
+  # already absolute and normalised (`..`, a trailing slash, a symlink
+  # component) would hash to a different string than Python sees and the
+  # names would disagree again. `/. + path` normalises `.`/`..` and a
+  # trailing slash lexically (the same as Python's `os.path.normpath`,
+  # which `Path.resolve()` applies before any symlink resolution), but
+  # neither Nix nor Python can observe a symlink target at eval/import
+  # time — on a NixOS or Home Manager host both the Nix-supplied hermesHome
+  # and the running process's HERMES_HOME are read from the exact same
+  # config attribute, so both sides resolve it against the identical
+  # filesystem and agree regardless. Normalise defensively anyway: it is
+  # free, and it protects a caller who passes an unnormalised string.
+  serviceSuffix =
+    { hermesHome, accountHome }:
+    let
+      normalise = p: toString (if lib.hasPrefix "/" p then /. + p else p);
+      home = normalise hermesHome;
+      default = normalise "${accountHome}/.hermes";
+    in
+    if home == default then "" else builtins.substring 0 8 (builtins.hashString "sha256" home);
+
+  # Systemd unit base name, mirroring hermes_cli.gateway.get_service_name().
+  serviceName =
+    args:
+    let
+      suffix = serviceSuffix args;
+    in
+    "hermes-gateway" + lib.optionalString (suffix != "") "-${suffix}";
+
+  # launchd label, mirroring hermes_cli.gateway_launchd.get_launchd_label().
+  # launchd uses a reverse-DNS-style label and a different separator
+  # ("ai.hermes.gateway-<suffix>") from the systemd unit
+  # ("hermes-gateway-<suffix>"); only the suffix rule is shared.
+  launchdLabel =
+    args:
+    let
+      suffix = serviceSuffix args;
+    in
+    "ai.hermes.gateway" + lib.optionalString (suffix != "") "-${suffix}";
 in
 {
   inherit
@@ -1238,6 +1311,7 @@ in
     effectivePackage
     gatewayArgv
     installPackageRemovedMessage
+    launchdLabel
     mcpServerType
     mcpServersToConfig
     mkConfigFiles
@@ -1247,6 +1321,8 @@ in
     pluginNameAssertions
     processEnvironment
     processPath
+    serviceName
+    serviceSuffix
     sharedOptions
     stateSubdirs
     workspaceFilesAssertions

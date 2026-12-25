@@ -49,6 +49,20 @@
 
       hermesHome = "${cfg.stateDir}/.hermes";
 
+      # The gateway unit's name, following Hermes's own
+      # hermes_cli.gateway.get_service_name() rule (see the long comment in
+      # moduleCommon.nix). The NixOS module always sets `hermesHome` to
+      # `${stateDir}/.hermes` AND gives the service user's account home as
+      # `stateDir` (below, in `users.users.${cfg.user}.home`), so `hermesHome`
+      # IS that account's native default home and the suffix is always "" —
+      # this literally always evaluates to the bare `hermes-gateway`. Still
+      # computed through the shared helper, and not hardcoded, so a future
+      # change to either side cannot reintroduce the mismatch silently.
+      gatewayServiceName = common.serviceName {
+        inherit hermesHome;
+        accountHome = cfg.stateDir;
+      };
+
       # In container mode, the agent uses the mount path in the container.
       effectiveWorkDir = if cfg.container.enable then containerWorkDir else cfg.workingDirectory;
 
@@ -596,7 +610,7 @@
           # MODE A: Native systemd service (default)
           # ══════════════════════════════════════════════════════════════════
           (lib.mkIf (!cfg.container.enable) {
-            systemd.services.hermes-agent = {
+            systemd.services.${gatewayServiceName} = {
               description = "Hermes Agent Gateway";
               wantedBy = [ "multi-user.target" ];
               # linger-users.service is the unit that runs `loginctl
@@ -678,7 +692,7 @@
               mode = "0644";
             };
 
-            systemd.services.hermes-agent = {
+            systemd.services.${gatewayServiceName} = {
               description = "Hermes Agent Gateway (container)";
               wantedBy = [ "multi-user.target" ];
               after = [

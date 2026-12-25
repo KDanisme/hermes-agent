@@ -165,11 +165,18 @@
           argv,
           logName,
           environment ? { },
+          # Home Manager's `launchd.agents.<name>` picks the plist FILE
+          # name only. `Label` inside the plist is the identity launchctl
+          # and hermes_cli's own discovery use, so it must follow Hermes's
+          # own naming, not the attribute name. Defaults to the Home
+          # Manager convention for logName-only callers (hermes-backend),
+          # which has no Hermes-side discovery to agree with.
+          label ? "org.nix-community.home.${logName}",
         }:
         {
           enable = true;
           config = {
-            Label = "org.nix-community.home.${logName}";
+            Label = label;
             ProgramArguments = argv;
             EnvironmentVariables =
               processEnvironment
@@ -411,8 +418,29 @@
             }
 
             # ── Linux: systemd user services ───────────────────────────────
+            # The unit name MUST be Hermes's own name for this HERMES_HOME
+            # (common.serviceName), not a fixed string. hermes_cli's own
+            # service discovery (gateway_runtime_service._systemd) looks
+            # only for `hermes-gateway[-<suffix>].service`, never for a
+            # hardcoded `hermes-agent.service`. A mismatch here is silent:
+            # `hermes` believes no gateway is installed, starts an
+            # unmanaged one of its own, that process wins the host-wide
+            # gateway lock, and THIS unit's `hermes gateway run` then finds
+            # the lock held, exits non-zero, and restart-loops forever.
+            #
+            # BACKWARD COMPATIBILITY: a host already running the old
+            # `hermes-agent.service` keeps it running after an upgrade —
+            # Home Manager only adds/updates the units your configuration
+            # still names, it does not remove ones that fall out of the
+            # generation. Run this once after upgrading:
+            #   systemctl --user disable --now hermes-agent.service
             (lib.mkIf (isLinux && cfg.gateway.enable) {
-              systemd.user.services.hermes-agent = mkUnit {
+              systemd.user.services.${
+                common.serviceName {
+                  hermesHome = cfg.hermesHome;
+                  accountHome = config.home.homeDirectory;
+                }
+              } = mkUnit {
                 description = "Hermes Agent Gateway";
                 argv = common.gatewayArgv cfg;
               };
@@ -427,10 +455,24 @@
             })
 
             # ── Darwin: launchd agents ─────────────────────────────────────
+            # Same reasoning as the systemd unit above: the LABEL (not the
+            # Home Manager attribute name, which only picks the plist's
+            # file name convention) must be what
+            # hermes_cli.gateway_launchd.get_launchd_label() computes, or
+            # hermes_cli's launchd discovery never finds this agent.
+            #
+            # BACKWARD COMPATIBILITY: a Mac already running the old
+            # `org.nix-community.home.hermes-agent` label keeps it loaded
+            # after an upgrade. Run this once:
+            #   launchctl bootout gui/$(id -u)/org.nix-community.home.hermes-agent
             (lib.mkIf (isDarwin && cfg.gateway.enable) {
               launchd.agents.hermes-agent = mkAgent {
                 argv = common.gatewayArgv cfg;
                 logName = "hermes-agent";
+                label = common.launchdLabel {
+                  hermesHome = cfg.hermesHome;
+                  accountHome = config.home.homeDirectory;
+                };
               };
             })
 

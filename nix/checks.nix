@@ -303,12 +303,12 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
 
             failures =
               lib.optional (names != [
-                "hermes-agent"
                 "hermes-backend"
-              ]) "expected hermes-agent + hermes-backend processes, got: ${toString names}"
+                "hermes-gateway"
+              ]) "expected hermes-gateway + hermes-backend processes, got: ${toString names}"
               ++ lib.optional (
-                !lib.hasInfix "bin/hermes gateway" (argvOf "hermes-agent")
-              ) "gateway process does not run `hermes gateway`: ${argvOf "hermes-agent"}"
+                !lib.hasInfix "bin/hermes gateway" (argvOf "hermes-gateway")
+              ) "gateway process does not run `hermes gateway`: ${argvOf "hermes-gateway"}"
               ++ lib.optional (
                 !lib.hasInfix "bin/hermes serve" (argvOf "hermes-backend")
               ) "backend process does not run `hermes serve`: ${argvOf "hermes-backend"}"
@@ -833,17 +833,17 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
 
             failures =
               lib.optional (names != [
-                "hermes-agent"
                 "hermes-backend"
-              ]) "expected hermes-agent + hermes-backend units, got: ${toString names}"
+                "hermes-gateway"
+              ]) "expected hermes-gateway + hermes-backend units, got: ${toString names}"
               ++ lib.optional (
-                !lib.hasInfix "bin/hermes gateway" (execOf "hermes-agent")
-              ) "gateway unit does not run `hermes gateway`: ${execOf "hermes-agent"}"
+                !lib.hasInfix "bin/hermes gateway" (execOf "hermes-gateway")
+              ) "gateway unit does not run `hermes gateway`: ${execOf "hermes-gateway"}"
               ++ lib.optional (
                 !lib.hasInfix "bin/hermes dashboard" (execOf "hermes-backend")
               ) "backend unit does not run `hermes dashboard`: ${execOf "hermes-backend"}"
               ++ lib.optional (
-                units.hermes-agent.environment.HERMES_HOME != units.hermes-backend.environment.HERMES_HOME
+                units.hermes-gateway.environment.HERMES_HOME != units.hermes-backend.environment.HERMES_HOME
               ) "gateway and backend must share one HERMES_HOME"
               ++ lib.optional (
                 !lib.hasInfix "/var/lib/hermes/.hermes/SOUL.md" activation
@@ -1003,12 +1003,12 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
             configOf = settings: (evalNixosModule ({ enable = true; } // settings)).config;
 
             managed = configOf { };
-            gateway = managed.systemd.services.hermes-agent;
+            gateway = managed.systemd.services.hermes-gateway;
             gatewayUser = gateway.serviceConfig.User;
 
             # The operator declares the user themselves. Nothing here knows
             # whether they lingered it, so nothing may assume a bus.
-            unmanaged = (configOf { createUser = false; }).systemd.services.hermes-agent;
+            unmanaged = (configOf { createUser = false; }).systemd.services.hermes-gateway;
 
             failures =
               lib.optional (!((managed.users.users.${gatewayUser}.linger or false) == true))
@@ -1142,7 +1142,7 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
                   documents."notes/oncall.md" = "updated";
                   hermesHomeFiles."extra/docs.md" = "updated";
                 };
-                systemd.services.hermes-agent.wantedBy = lib.mkForce [ ];
+                systemd.services.hermes-gateway.wantedBy = lib.mkForce [ ];
                 # Named like the sops-nix snippet, so the module orders its
                 # setup after it. Both secrets are readable by root only.
                 system.activationScripts.setupSecrets.text = ''
@@ -1353,6 +1353,45 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
             ${self'.packages.desktop}/bin/hermes-desktop ${hermes-agent}/bin/hermes
           mkdir -p $out
         '';
+
+        # ── Nix and Python must name the gateway unit identically ────────
+        # nix/moduleCommon.nix's serviceSuffix/serviceName/launchdLabel
+        # reimplement hermes_cli.gateway._profile_suffix() /
+        # get_service_name() / hermes_cli.gateway_launchd.get_launchd_label()
+        # so the NixOS and Home Manager modules can name their unit without
+        # hardcoding a name that silently drifts from what Hermes's own
+        # service discovery (hermes_cli.gateway_runtime_service._systemd,
+        # _launchd) looks for. A mismatch there means the Nix-managed unit
+        # becomes invisible to `hermes`, a competing unmanaged gateway wins
+        # the host lock, and the real unit exits TEMPFAIL and
+        # restart-loops forever. This check runs the REAL Python
+        # implementation against the same two homes the Nix side was
+        # given — an account-native default home (bare `hermes-gateway`) and
+        # an arbitrary custom home (hashed) — and fails the build the moment
+        # the two sides disagree.
+        gateway-service-name-matches-python =
+          let
+            common = import ./moduleCommon.nix { inherit lib; };
+            accountHome = "/home/hermes-check";
+            defaultHermesHome = "${accountHome}/.hermes";
+            customHermesHome = "/opt/hermes-custom-root/.hermes";
+            nameArgs = hermesHome: {
+              inherit hermesHome;
+              inherit accountHome;
+            };
+          in
+          pkgs.runCommand "hermes-gateway-service-name-matches-python" { } ''
+            ${hermesVenv}/bin/python3 ${./tests/service-name.py} \
+              ${lib.escapeShellArg defaultHermesHome} \
+              ${lib.escapeShellArg customHermesHome} \
+              ${lib.escapeShellArg (common.serviceSuffix (nameArgs defaultHermesHome))} \
+              ${lib.escapeShellArg (common.serviceSuffix (nameArgs customHermesHome))} \
+              ${lib.escapeShellArg "${common.serviceName (nameArgs defaultHermesHome)}.service"} \
+              ${lib.escapeShellArg "${common.serviceName (nameArgs customHermesHome)}.service"} \
+              ${lib.escapeShellArg (common.launchdLabel (nameArgs defaultHermesHome))} \
+              ${lib.escapeShellArg (common.launchdLabel (nameArgs customHermesHome))}
+            mkdir -p $out
+          '';
 
         # Verify CLI subcommands are accessible
         cli-commands = pkgs.runCommand "hermes-cli-commands" { } ''
