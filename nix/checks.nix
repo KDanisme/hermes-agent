@@ -301,14 +301,17 @@ json.dump(sorted(leaf_paths(DEFAULT_CONFIG)), sys.stdout, indent=2)
 
             activation = cfg.home.activation.hermesAgentSetup.data;
 
+            # Only the systemd unit is renamed; the launchd agent keeps its name.
+            gatewayName = if pkgs.stdenv.hostPlatform.isDarwin then "hermes-agent" else "hermes-gateway";
+
             failures =
-              lib.optional (names != [
-                "hermes-agent"
+              lib.optional (names != lib.sort lib.lessThan [
+                gatewayName
                 "hermes-backend"
-              ]) "expected hermes-agent + hermes-backend processes, got: ${toString names}"
+              ]) "expected ${gatewayName} + hermes-backend processes, got: ${toString names}"
               ++ lib.optional (
-                !lib.hasInfix "bin/hermes gateway" (argvOf "hermes-agent")
-              ) "gateway process does not run `hermes gateway`: ${argvOf "hermes-agent"}"
+                !lib.hasInfix "bin/hermes gateway" (argvOf gatewayName)
+              ) "gateway process does not run `hermes gateway`: ${argvOf gatewayName}"
               ++ lib.optional (
                 !lib.hasInfix "bin/hermes serve" (argvOf "hermes-backend")
               ) "backend process does not run `hermes serve`: ${argvOf "hermes-backend"}"

@@ -59,7 +59,7 @@ in `~/.hermes/.env`. On NixOS, `services.hermes-agent.environment` is written to
 entry in `services.hermes-agent.container.extraOptions` with the directory mounted
 through `container.extraVolumes`. The Home Manager module writes
 `services.hermes-agent.environment` to the same `.env`: set the variable on the
-user units instead, with `systemd.user.services.hermes-agent.Service.Environment`
+user units instead, with `systemd.user.services.hermes-gateway.Service.Environment`
 (and `hermes-backend`) on Linux, or
 `launchd.agents.hermes-agent.config.EnvironmentVariables` (and `hermes-backend`)
 on macOS.

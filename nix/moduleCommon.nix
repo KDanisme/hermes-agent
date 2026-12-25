@@ -489,7 +489,14 @@ let
       extraArgs = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Extra command-line arguments for `hermes gateway`.";
+        description = ''
+          Extra command-line arguments for `hermes gateway run`.
+
+          Only `--quiet` and `--external-supervisor` pass identity
+          verification (`verify_gateway_argv`); client-side service
+          discovery refuses to reuse a unit whose command line carries any
+          other flag here, and falls back to an unmanaged gateway instead.
+        '';
       };
 
       restart = mkOption {
@@ -975,11 +982,17 @@ let
     '';
 
   # ── Process argv ────────────────────────────────────────────────────────
+  # "run", not just "gateway": verify_gateway_argv (identity verification
+  # that client discovery uses before reusing an installed unit) requires
+  # argv[:2] == ["gateway", "run"] and only --quiet/--external-supervisor
+  # after it, so a unit missing "run" is found by discovery and then
+  # rejected as unverifiable.
   gatewayArgv =
     cfg:
     [
       "${effectivePackage cfg}/bin/hermes"
       "gateway"
+      "run"
     ]
     ++ cfg.extraArgs;
 

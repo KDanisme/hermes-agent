@@ -776,7 +776,7 @@ sudo systemctl restart hermes-agent
 
 # Home Manager on Linux
 home-manager switch
-systemctl --user restart hermes-agent
+systemctl --user restart hermes-gateway
 
 # Home Manager on macOS
 home-manager switch
@@ -797,8 +797,8 @@ See [What clients notice after the move](../user-guide/features/web-dashboard.md
 
 ```bash
 # Linux
-systemctl --user status hermes-agent
-journalctl --user -u hermes-agent -f
+systemctl --user status hermes-gateway
+journalctl --user -u hermes-gateway -f
 
 # macOS
 launchctl list | grep hermes

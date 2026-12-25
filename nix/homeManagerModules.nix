@@ -412,7 +412,7 @@
 
             # ── Linux: systemd user services ───────────────────────────────
             (lib.mkIf (isLinux && cfg.gateway.enable) {
-              systemd.user.services.hermes-agent = mkUnit {
+              systemd.user.services.hermes-gateway = mkUnit {
                 description = "Hermes Agent Gateway";
                 argv = common.gatewayArgv cfg;
               };
@@ -427,6 +427,7 @@
             })
 
             # ── Darwin: launchd agents ─────────────────────────────────────
+            # Not renamed: discovery has no bare-label pin on launchd.
             (lib.mkIf (isDarwin && cfg.gateway.enable) {
               launchd.agents.hermes-agent = mkAgent {
                 argv = common.gatewayArgv cfg;

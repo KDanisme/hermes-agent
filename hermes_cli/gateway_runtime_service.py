@@ -45,16 +45,17 @@ def remaining(deadline: float) -> float:
 def service_suffix(home: Path) -> str:
     """Host-service suffix for the REQUESTED home, never the initiating client's env.
 
-    Same rule as ``hermes_cli.gateway._profile_suffix``: only the platform-native
-    default home owns the bare unit name; ``<root>/profiles/<name>`` yields the
-    profile name; any other root (Docker, a temp harness) yields a path hash so a
-    custom root can never resolve to the production ``hermes-gateway`` unit.
+    Same rule as ``hermes_cli.gateway._profile_suffix``: the platform-native default
+    home and the home pinned by an installed bare ``hermes-gateway.service`` (Linux
+    only; see ``_bare_unit_pinned_home``) own the bare unit name; ``<root>/profiles/<name>``
+    yields the profile name; any other root (Docker, a temp harness) yields a path hash
+    so a custom root can never resolve to the production ``hermes-gateway`` unit.
     """
     from hermes_constants import account_default_hermes_home
-    from hermes_cli.gateway import _profile_name_from_home
+    from hermes_cli.gateway import _bare_unit_pinned_home, _profile_name_from_home
     default = account_default_hermes_home().resolve()
     home = home.resolve()
-    if home == default:
+    if home == default or home == _bare_unit_pinned_home():
         return ""
     root = default
     if not home.is_relative_to(default):

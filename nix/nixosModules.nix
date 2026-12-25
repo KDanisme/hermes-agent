@@ -596,6 +596,13 @@
           # MODE A: Native systemd service (default)
           # ══════════════════════════════════════════════════════════════════
           (lib.mkIf (!cfg.container.enable) {
+            # Client service discovery would look for `hermes-gateway[-<suffix>]`
+            # here too, but this unit cannot pass verify_systemd (ExecStartPre
+            # from preStart when lingerEnabled, and User=hermes virtually
+            # never matches the calling uid), so renaming it would only make
+            # `sudo hermes …` (HERMES_HOME exported by addToSystemPackages)
+            # find it, fail identity verification, and error instead of
+            # falling back — worse than today. Left as `hermes-agent`.
             systemd.services.hermes-agent = {
               description = "Hermes Agent Gateway";
               wantedBy = [ "multi-user.target" ];
