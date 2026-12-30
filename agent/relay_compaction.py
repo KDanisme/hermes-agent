@@ -86,7 +86,8 @@ def emit_compaction_mark(
     try:
         host.run_in_session(
             session, host.relay.scope.event, name, handle=handle, data=data,
-            data_schema=dict(COMPACTION_DATA_SCHEMA), metadata=relay_runtime.runtime_metadata(host.runtime_id),
+            data_schema=dict(COMPACTION_DATA_SCHEMA),
+            metadata=relay_runtime.runtime_metadata(host.runtime_id, profile_name=host.profile_name),
             timeout=relay_runtime.SCOPE_OP_TIMEOUT,
         )
     except TimeoutError:

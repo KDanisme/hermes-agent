@@ -48,6 +48,9 @@ LOGICAL_LLM_SCOPE = "hermes.logical_llm_call"
 RUNTIME_SCHEMA_KEY = "hermes.relay.schema_version"
 RUNTIME_SCHEMA_VERSION = "hermes.relay.runtime.v1"
 RUNTIME_INSTANCE_KEY = "hermes.relay.runtime_instance"
+# Stamped on every Hermes-owned scope so Tempo (or any OTLP consumer) can tell which profile
+# emitted a span even though `service.name` is process-wide (see RUNTIME_PROFILE_KEY below).
+RUNTIME_PROFILE_KEY = "hermes.profile"
 RELAY_PLUGINS_EXECUTION_CONSUMER = "hermes.nemo_relay.plugins"
 _PROFILE_KEY_CACHE: dict[str, str] = {}
 
@@ -85,9 +88,26 @@ _SCOPE_OP_EXECUTOR = _Lazy(_new_scope_op_executor)
 _scope_op_executor = _SCOPE_OP_EXECUTOR.get
 
 
-def runtime_metadata(runtime_id: str, **extra: Any) -> dict[str, Any]:
-    """Return the scope metadata that stamps every Hermes-owned Relay scope."""
-    return {RUNTIME_SCHEMA_KEY: RUNTIME_SCHEMA_VERSION, RUNTIME_INSTANCE_KEY: runtime_id, **extra}
+def runtime_metadata(runtime_id: str, *, profile_name: str | None = None, **extra: Any) -> dict[str, Any]:
+    """Return the scope metadata that stamps every Hermes-owned Relay scope.
+
+    ``profile_name`` distinguishes spans from different Hermes profiles (default/coder/studio/...)
+    hosted in the SAME process: ``_ProcessRelayPluginConfiguration`` lets only the first profile
+    host initialize the Relay/OTel exporter for the whole process, so every profile's spans carry
+    that first profile's ``service.name`` resource attribute — a process-wide OTel Resource field
+    cannot be made per-profile without one exporter per profile (not how Relay is wired: one
+    ``nemo_relay`` module, one scope tree, one plugin configuration). Promoting this metadata key
+    to a SPAN attribute (not a resource attribute — resource attributes are shared by every span an
+    exporter emits, so promoting a per-scope value there just makes the last writer win across
+    concurrent profiles) gives each span its own distinguishing value regardless of which profile's
+    host emitted it. The relay-plugins.toml OTLP endpoint must list ``promote_metadata_prefixes =
+    ["hermes.profile"]`` for the value to reach the span as the ``hermes.profile`` attribute (otherwise
+    it is exported as ``nemo_relay.start.metadata.hermes.profile``).
+    """
+    metadata = {RUNTIME_SCHEMA_KEY: RUNTIME_SCHEMA_VERSION, RUNTIME_INSTANCE_KEY: runtime_id, **extra}
+    if profile_name:
+        metadata.setdefault(RUNTIME_PROFILE_KEY, profile_name)
+    return metadata
 
 
 def _scope_input(cwd: Any = None) -> dict[str, str]:
@@ -445,6 +465,12 @@ class RelayRuntime:
         self.relay = relay or _load_nemo_relay()
         self.profile_key = profile_key or current_profile_key()
         self.runtime_id = uuid.uuid4().hex
+        # Human-readable profile label (default/coder/studio/...) for RUNTIME_PROFILE_KEY; read
+        # once at construction time, when this host's ambient HERMES_HOME is still its own (a
+        # delegated profile's host is built from inside `delegated_profile_scope`, see
+        # agent/subagents/routes.py). Never raises: a profile layout this helper can't name (e.g.
+        # a custom HERMES_HOME) just means no "hermes.profile" attribute, not a startup failure.
+        self.profile_name = _active_profile_display_name()
         self._sessions_lock, self._execution_consumers_lock = threading.RLock(), threading.RLock()
         self._sessions: dict[str, RelaySession] = {}
         self._subagent_parents: dict[str, str] = {}
@@ -558,7 +584,8 @@ class RelayRuntime:
                 session.cwd = _scope_input(cwd).get("cwd", "")
             if session.handle is None:
                 self._open_session_scope(
-                    session, {**(metadata or {}), **runtime_metadata(self.runtime_id)},
+                    session,
+                    {**(metadata or {}), **runtime_metadata(self.runtime_id, profile_name=self.profile_name)},
                     resolve_parent=True, data=data, exit_fallback=True,
                 )
         return session
@@ -577,7 +604,8 @@ class RelayRuntime:
             try:
                 self.run_in_session(
                     session, self.relay.scope.pop, old_handle, output={"hermes.session.segment_reason": reason},
-                    metadata=runtime_metadata(self.runtime_id), timeout=SCOPE_OP_TIMEOUT,
+                    metadata=runtime_metadata(self.runtime_id, profile_name=self.profile_name),
+                    timeout=SCOPE_OP_TIMEOUT,
                 )
             except Exception:
                 logger.warning(
@@ -585,7 +613,8 @@ class RelayRuntime:
                     session.session_id, session.segment - 1, exc_info=True,
                 )
             scope_metadata = runtime_metadata(
-                self.runtime_id, **{"hermes.session.segment": session.segment, "hermes.session.segment_reason": reason},
+                self.runtime_id, profile_name=self.profile_name,
+                **{"hermes.session.segment": session.segment, "hermes.session.segment_reason": reason},
             )
             try:
                 self._open_session_scope(session, scope_metadata, resolve_parent=False)
@@ -812,7 +841,8 @@ class RelayRuntime:
         try:
             failure = run_in_session(
                 session, self._pop_with_drain, handle, output=output or {},
-                metadata=runtime_metadata(self.runtime_id), session_root=session.handle,
+                metadata=runtime_metadata(self.runtime_id, profile_name=self.profile_name),
+                session_root=session.handle,
                 drain_limit=drain_limit, allow_closing=allow_closing, timeout=SCOPE_OP_TIMEOUT,
             )
         except Exception as exc:
@@ -1176,7 +1206,7 @@ class RelaySessionCoordinator:
             turn_metadata = dict(metadata or {})
             turn_metadata.update(
                 runtime_metadata(
-                    host.runtime_id,
+                    host.runtime_id, profile_name=host.profile_name,
                     **{"hermes.execution_surface": lease.platform or "unknown"},
                 )
             )
@@ -1431,6 +1461,18 @@ def current_profile_key() -> str:
     if not home.is_absolute():
         return str(home.resolve())
     return _PROFILE_KEY_CACHE.get(str(home)) or _PROFILE_KEY_CACHE.setdefault(str(home), str(home.resolve()))
+
+
+def _active_profile_display_name() -> str:
+    """Human-readable profile label (``default``/``coder``/``studio``/``custom``) for the CURRENT
+    ambient ``HERMES_HOME``, or ``\"\"`` if it cannot be determined. Best-effort: this only labels
+    spans, so an import failure here must never block Relay host construction."""
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        name = get_active_profile_name()
+    except Exception:
+        return ""
+    return name if name and name != "custom" else ""
 
 
 def _load_nemo_relay() -> Any:

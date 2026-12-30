@@ -711,7 +711,9 @@ def _logical_parent(
                 handle = turn.logical_llm_calls[request_id] = runtime.run_in_session(
                     session, runtime.relay.scope.push, relay_runtime.LOGICAL_LLM_SCOPE,
                     runtime.relay.ScopeType.Function, handle=parent, input={},
-                    metadata=relay_runtime.runtime_metadata(runtime.runtime_id, **{"hermes.call_role": call_role}),
+                    metadata=relay_runtime.runtime_metadata(
+                        runtime.runtime_id, profile_name=runtime.profile_name, **{"hermes.call_role": call_role}
+                    ),
                 )
     return turn, handle, request_id
 
@@ -750,7 +752,8 @@ def _complete_logical(
             # so the handle can still leave ``logical_llm_calls`` either way.
             popped = (operation_lease or lease.host).run_in_session(
                 lease.session, relay_runtime.pop_relay_scope_if_top, lease.host.relay, handle,
-                output=output, metadata=relay_runtime.runtime_metadata(lease.host.runtime_id),
+                output=output,
+                metadata=relay_runtime.runtime_metadata(lease.host.runtime_id, profile_name=lease.host.profile_name),
             )
         except Exception:
             # Provider result is authoritative; retain the handle so turn finalization can retry.

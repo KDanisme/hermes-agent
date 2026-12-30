@@ -45,11 +45,14 @@ def execute(
         raw_result.update(value=result, json=_jsonable(result))
         return runtime.relay.ToolExecutionResult(raw_result["json"])
 
+    tool_metadata = _jsonable(metadata or {})
+    if runtime.profile_name:
+        tool_metadata.setdefault(relay_runtime.RUNTIME_PROFILE_KEY, runtime.profile_name)
     try:
         managed = _run_awaitable(
             runtime.run_in_session_async(
                 session, runtime.relay.tools.execute, tool_name, _jsonable(args), invoke,
-                handle=parent, metadata=_jsonable(metadata or {}), tool_call_id=tool_call_id or None,
+                handle=parent, metadata=tool_metadata, tool_call_id=tool_call_id or None,
             )
         )
     except BaseException as exc:

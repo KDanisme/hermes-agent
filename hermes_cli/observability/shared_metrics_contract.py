@@ -9,6 +9,7 @@ from agent.error_classifier import FailoverReason
 from agent.relay_runtime import (
     LOGICAL_LLM_SCOPE,
     RUNTIME_INSTANCE_KEY,
+    RUNTIME_PROFILE_KEY,
     RUNTIME_SCHEMA_KEY,
     RUNTIME_SCHEMA_VERSION,
 )
@@ -1298,7 +1299,7 @@ def _relay_metadata(
     metadata = getattr(event, "metadata", None)
     if not isinstance(metadata, dict) or metadata.get(schema_key) != schema_version:
         return None
-    allowed = {schema_key, RUNTIME_INSTANCE_KEY, COMMIT_TICKET_KEY, "otel.status_code", *extra_keys}
+    allowed = {schema_key, RUNTIME_INSTANCE_KEY, RUNTIME_PROFILE_KEY, COMMIT_TICKET_KEY, "otel.status_code", *extra_keys}
     if set(metadata) - allowed or metadata.get("otel.status_code", "OK") not in {"OK", "ERROR"}:
         return None
     return metadata
