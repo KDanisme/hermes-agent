@@ -408,6 +408,31 @@ class _ProcessRelayPluginConfiguration:
         self._relay = self._activation = None
         return True
 
+    def flush_while_shared(self, owner: Any, relay: Any) -> None:
+        """Flush subscribers for a host leaving a configuration other hosts still own.
+
+        ``_clear_active`` flushes only when the LAST owner releases. One Hermes process hosts one
+        Relay runtime per profile (``RelayHostRegistry``), so a profile host shutting down while a
+        sibling profile keeps the configuration alive would leave its just-closed session spans
+        queued in the exporter for as long as the surviving host runs. Bounded on a daemon thread:
+        a wedged exporter costs those spans, never the shutdown.
+        """
+        with self._lock:
+            shared = bool(self._owners - {id(owner)})
+        if not shared:
+            return  # the release that follows clears the configuration and flushes once
+        try:
+            _run_on_daemon_thread(
+                lambda: _resolve_plugin_awaitable(relay.subscribers.flush_async()),
+                name="hermes-nemo-relay-shutdown-flush", timeout=SCOPE_OP_TIMEOUT,
+                timeout_message=(
+                    f"Hermes Relay subscriber flush exceeded {SCOPE_OP_TIMEOUT}s on host shutdown; abandoning it "
+                    "so shutdown can proceed — spans still queued in the exporter are lost"
+                ),
+            )
+        except Exception:
+            logger.warning("Hermes Relay subscriber flush on host shutdown failed", exc_info=True)
+
 
 _PLUGIN_CONFIGURATION = _ProcessRelayPluginConfiguration()
 atexit.register(_PLUGIN_CONFIGURATION.retry_pending_cleanup)
@@ -574,16 +599,29 @@ class RelayRuntime:
         self, event: dict[str, Any], *, metadata: dict[str, Any] | None = None,
         cwd: str | None = None,
     ) -> RelaySession | None:
-        """Open a child Agent scope under its spawning turn when available."""
+        """Open a child Agent scope under its spawning turn when available.
+
+        ``event["parent_handle"]`` is the cross-host hand-off: a child delegated to ANOTHER profile
+        runs under that profile's own ``RelayRuntime`` (``delegated_profile_scope`` rebinds
+        HERMES_HOME, so ``current_profile_key()`` — and therefore ``HOST_REGISTRY.for_profile()`` —
+        resolve to the child's home). The parent's session and turn live in the other host, so the
+        lookups below find nothing and the child would open a fresh ROOT scope with its own trace id.
+        The spawning side captures the live scope handle before entering the profile scope and
+        passes it here; Relay scope handles are process-global (one ``nemo_relay`` module object,
+        one scope tree, one plugin configuration — ``_ProcessRelayPluginConfiguration``), so a handle
+        minted by one host parents correctly under another.
+        """
         parent_session_id = str(event.get("parent_session_id") or "")
         child_session_id = str(event.get("child_session_id") or "")
         if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
             return None
-        parent = self.ensure_session({"session_id": parent_session_id})
-        parent_handle = None if parent is None else parent.handle
-        turn = active_turn(parent_session_id)  # already proved liveness and (RelayRuntime host) an open session
-        if turn is not None and turn.handle is not None and turn.lease.host is self:
-            parent_handle = turn.handle
+        parent_handle = event.get("parent_handle")
+        if parent_handle is None:
+            parent = self.ensure_session({"session_id": parent_session_id})
+            parent_handle = None if parent is None else parent.handle
+            turn = active_turn(parent_session_id)  # already proved liveness and (RelayRuntime host) an open session
+            if turn is not None and turn.handle is not None and turn.lease.host is self:
+                parent_handle = turn.handle
         with self._sessions_lock:
             if self._closing:
                 return None
@@ -842,6 +880,9 @@ class RelayRuntime:
             if self._plugin_configuration_registered:
                 if self._plugins_active():
                     self.release_managed_execution(RELAY_PLUGINS_EXECUTION_CONSUMER)
+                    # The sessions above just closed their root spans. ``release`` only flushes when
+                    # this is the LAST host; a sibling profile host keeps them queued otherwise.
+                    _PLUGIN_CONFIGURATION.flush_while_shared(self, self.relay)
                 _PLUGIN_CONFIGURATION.release(self)
                 self._plugin_configuration_registered = False
                 with contextlib.suppress(Exception):
@@ -969,6 +1010,44 @@ def managed_callback_guard():
         _MANAGED_CALLBACK_DEPTH.reset(token)
 
 
+def reset_managed_callback_depth() -> contextvars.Token:
+    """Clear the managed-callback marker in the CURRENT context; return the token to restore it.
+
+    Only for work that genuinely leaves the blocked loop behind: a ``delegate_task`` child runs its
+    whole conversation on its own worker thread with its own event loop, so the #77244 hazard the
+    guard exists for (awaiting a Future bound to the outer, blocked loop) cannot apply to it. Without
+    this reset the marker rides ``copy_context()`` into the child and every model and tool call it
+    makes takes the unmanaged path: no Relay span, no traceparent on the wire. Never call it for a
+    nested call on the SAME loop (the vision_analyze auxiliary path) — that is exactly the deadlock
+    the guard prevents. Pair every call with ``restore_managed_callback_depth`` in a ``finally``.
+    """
+    return _MANAGED_CALLBACK_DEPTH.set(0)
+
+
+def restore_managed_callback_depth(token: contextvars.Token) -> None:
+    """Undo ``reset_managed_callback_depth``. Fail-open: a token from another context is ignored."""
+    with contextlib.suppress(ValueError, RuntimeError):
+        _MANAGED_CALLBACK_DEPTH.reset(token)
+
+
+def relay_parent_handle_if_live(turn: RelayTurnContext | None) -> Any:
+    """The handle a delegated child should parent under, re-checked at attach time; else None.
+
+    The spawning turn is captured when the child is spawned, but the child opens its session later
+    on its own worker. A background or timed-out delegation can outlive that turn, so liveness is
+    checked again here, with the same tests ``active_turn()`` applies minus the profile test (the
+    child is deliberately on another profile). None sends ``register_subagent`` back to its own
+    lookup, which is what happened before cross-profile hand-off existed: a dead parent yields a new
+    root, never a child pushed under a popped scope.
+    """
+    if turn is None or not turn.relay_enabled or turn.closed or turn.lease.released:
+        return None
+    if turn.handle is not None:
+        return turn.handle
+    session = turn.lease.session
+    return None if session is None else session.handle
+
+
 def _warn_on_error(what: str, callback: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Run fail-open telemetry work: log ``Hermes Relay <what> failed`` and return None on error."""
     try:
@@ -1026,6 +1105,7 @@ class RelaySessionCoordinator:
         session_id: str,
         platform: str,
         parent_session_id: str = "",
+        parent_handle: Any = None,
         model: str = "",
         session_cwd: str | None = None,
         turn_cwd: str | None = None,
@@ -1035,7 +1115,8 @@ class RelaySessionCoordinator:
         if isinstance(host, RelayRuntime):
             context = {
                 "profile_key": profile_key, "session_id": session_id, "platform": platform,
-                "parent_session_id": parent_session_id, "model": model, "cwd": session_cwd,
+                "parent_session_id": parent_session_id, "parent_handle": parent_handle,
+                "model": model, "cwd": session_cwd,
             }
             session = _warn_on_error("conversation initialization", self._open_conversation_session, host, context)
         if turn_cwd is not None:
@@ -1058,7 +1139,10 @@ class RelaySessionCoordinator:
         metadata = {"hermes.execution_surface": context["platform"] or "unknown"}
         cwd = context.get("cwd")
         if parent_session_id and parent_session_id != session_id:
-            event = {"parent_session_id": parent_session_id, "child_session_id": session_id}
+            event = {
+                "parent_session_id": parent_session_id, "child_session_id": session_id,
+                "parent_handle": context.get("parent_handle"),
+            }
             return host.register_subagent(event, metadata=metadata, cwd=cwd)
         return host.ensure_session({"session_id": session_id}, metadata=metadata, cwd=cwd)
 

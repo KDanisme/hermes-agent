@@ -141,6 +141,13 @@ class TurnFacadeMixin:
                 profile_key=relay_runtime.current_profile_key(),
                 session_id=task_context["session_id"], platform=task_context["platform"],
                 parent_session_id=relay_parent_session_id,
+                # Set by the delegating parent (agent/subagents/child_run.py) so a child on another
+                # profile's Relay host still parents under the delegating turn — re-checked for
+                # liveness here, at attach time, since the child can outlive the turn.
+                parent_handle=(
+                    relay_runtime.relay_parent_handle_if_live(getattr(self, "_relay_parent_turn", None))
+                    if relay_parent_session_id else None
+                ),
                 model=str(getattr(self, "model", None) or ""),
                 session_cwd=relay_session_cwd,
                 turn_cwd=relay_turn_cwd,

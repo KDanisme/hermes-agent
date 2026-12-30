@@ -593,6 +593,26 @@ def _defer_close_after_timeout(child: Any, child_future: Any, *, cleanup: Any = 
     _resweep_timer.daemon = True
     _resweep_timer.start()
 
+def _capture_relay_parent_turn() -> Any:
+    """The spawning turn, if it is live and Relay-instrumented; otherwise None.
+
+    Read on the parent's thread and in the parent's profile scope: once the child enters
+    ``delegated_profile_scope`` the profile key changes, ``active_turn()`` refuses the parent's
+    lease and the parent's host is no longer the one the child resolves.
+
+    The TURN is kept, not its handle: the child opens its session later, on its worker, and a
+    background or timed-out delegation can outlive the turn that spawned it. Holding the turn lets
+    the child re-check liveness at the moment it attaches (``relay_parent_handle_if_live``) instead
+    of parenting under a scope that has already been popped.
+    """
+    with _quiet(None):
+        from agent import relay_runtime
+        turn = relay_runtime.current_turn()
+        if turn is not None and not turn.closed and turn.relay_enabled:
+            return turn
+    return None
+
+
 def worker_exit_event(child: Any) -> Optional[threading.Event]:
     """Set once the child's conversation worker has exited AND its teardown tail ran; None when the child never went
     through ``_ChildRun.cleanup``. A timed-out run returns while its worker still unwinds (the close is deferred to
@@ -1173,17 +1193,34 @@ class _ChildRun:
         task_text = self.goal if resume else _brief
         user_message: Any = _build_child_goal_message(task_text, _images, child) if _images else task_text
 
+        # The parent's Relay turn, read HERE in the parent's own profile scope and on the parent's
+        # thread. A profile-routed child resolves another RelayRuntime (its own HERMES_HOME), where
+        # the parent's session and turn do not exist, so without it the child's session scope would
+        # open as a fresh trace root (see RelayRuntime.register_subagent).
+        _relay_parent_turn = _capture_relay_parent_turn()
+
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
-            from agent.delegation_context import delegated_child_context
-            from agent.subagents.routes import child_profile_scope
-            # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(
-                str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
-            ):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
-                )
+            from agent import relay_runtime
+            # This worker owns its thread and (per call) its own event loop, so the #77244 guard the
+            # parent's delegate_task tool call set does not apply to it. Left set, it would make
+            # every model and tool call the child issues run unmanaged: unspanned and with no
+            # traceparent on the wire. Restored on the way out so a reused pool thread never
+            # carries the cleared marker into unrelated work.
+            depth_token = relay_runtime.reset_managed_callback_depth()
+            try:
+                child._relay_parent_turn = _relay_parent_turn
+                from agent.delegation_context import delegated_child_context
+                from agent.subagents.routes import child_profile_scope
+                # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
+                with child_profile_scope(child), delegated_child_context(
+                    str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
+                ):
+                    return child.run_conversation(
+                        user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                    )
+            finally:
+                relay_runtime.restore_managed_callback_depth(depth_token)
 
         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.
